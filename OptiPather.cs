@@ -18,7 +18,7 @@ using ExileCore2.Shared.Enums;
 
 using GameOffsets2.Native;
 
-using ImGuiNET;
+using Hexa.NET.ImGui;
 
 using RectangleF = ExileCore2.Shared.RectangleF;
 
@@ -31,7 +31,7 @@ namespace OptiPather;
 // loop only resolves live node positions for drawing.
 public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
 {
-    public const string Version = "3.0.0";
+    public const string Version = "3.1.1";
 
     // On-disk graph format version. Bump on any schema change to NodeDto/EdgeDto/GraphSnapshot;
     // a file written by a different version is discarded and rebuilt by re-panning the atlas.
@@ -3231,7 +3231,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
                 float halfH = cachedScreenRect.Height * 0.5f / minimapZoom * scale;
                 dl.AddRect(origin + new Vector2(Math.Clamp(lx - halfW, 0, innerW), Math.Clamp(ly - halfH, 0, innerH)),
                            origin + new Vector2(Math.Clamp(lx + halfW, 0, innerW), Math.Clamp(ly + halfH, 0, innerH)),
-                           Rgba(255, 200, 90, 230), 0f, ImDrawFlags.None, 2f);
+                           Rgba(255, 200, 90, 230), 0f, 2f);
             }
 
             foreach (var route in drawList) {
@@ -3541,7 +3541,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
         if (ImGui.IsItemActive())
             presetListWidth += ImGui.GetIO().MouseDelta.X;
         if (ImGui.IsItemHovered() || ImGui.IsItemActive())
-            ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeEW);
+            ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeEw);
 
         float maxW = Math.Max(140f, ImGui.GetWindowWidth() - 220f);
         presetListWidth = Math.Clamp(presetListWidth, 120f, maxW);
@@ -3571,7 +3571,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
 
     private void DrawPresetList(List<SearchPreset> presets)
     {
-        ImGui.BeginChild("##preset_list", new Vector2(presetListWidth, 0), ImGuiChildFlags.Border);
+        ImGui.BeginChild("##preset_list", new Vector2(presetListWidth, 0), ImGuiChildFlags.Borders);
         try {
             ImGui.TextDisabled("Searches");
             ImGui.Separator();
@@ -3634,7 +3634,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
 
     private void DrawPresetEditor(List<SearchPreset> presets)
     {
-        ImGui.BeginChild("##preset_editor", new Vector2(0, 0), ImGuiChildFlags.Border);
+        ImGui.BeginChild("##preset_editor", new Vector2(0, 0), ImGuiChildFlags.Borders);
         try {
             if (selectedPresetIndex < 0 || selectedPresetIndex >= presets.Count) {
                 ImGui.TextWrapped("Add a search on the left, then edit it here. Tick a search to draw it on the atlas; tick several to run them in parallel.");
@@ -3777,6 +3777,41 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
         }
     }
 
+    // The text only comes back from ImGui when the call reports an edit, so Enter is read from the key state
+    // instead of EnterReturnsTrue (which would hold every keystroke back until Enter).
+    private static bool DrawFilterBox(string id, ref string filter)
+    {
+        ImGui.InputTextWithHint(id, "Type to filter...", ref filter, 64);
+        return ImGui.IsKeyPressed(ImGuiKey.Enter, false) || ImGui.IsKeyPressed(ImGuiKey.KeypadEnter, false);
+    }
+
+    // Every endgame map the game defines, so a map can be searched before it has been seen on this atlas.
+    private List<string> endgameMapCatalog;
+    private DateTime endgameMapCatalogRetry = DateTime.MinValue;
+
+    private List<string> EndgameMapCatalog()
+    {
+        if (endgameMapCatalog != null || DateTime.UtcNow < endgameMapCatalogRetry)
+            return endgameMapCatalog ?? new List<string>();
+        endgameMapCatalogRetry = DateTime.UtcNow.AddSeconds(10);
+        try {
+            var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var map in GameController.Files.EndgameMaps.EntriesList) {
+                var area = map?.Area;
+                if (area == null || area.IsTown || area.IsHideout)
+                    continue;
+                var name = area.Name;
+                if (!string.IsNullOrWhiteSpace(name) && IsPlayerFacingContent(name))
+                    names.Add(name.Trim());
+            }
+            if (names.Count > 0)
+                endgameMapCatalog = names.ToList();
+        } catch (Exception e) {
+            LogError("Reading the endgame map list failed: " + e.Message);
+        }
+        return endgameMapCatalog ?? new List<string>();
+    }
+
     // The searchable content/mod picker: a combo whose popup opens with a type-to-filter box, narrowing the
     // well-known types plus whatever this atlas exposes like a fuzzy finder. Returns true when the pick changed.
     private bool DrawContentCombo(string id, string current, out string picked)
@@ -3798,8 +3833,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
                 }
 
                 ImGui.SetNextItemWidth(-float.Epsilon);
-                bool enter = ImGui.InputTextWithHint(id + "_filter", "Type to filter...",
-                    ref mapFinderContentFilter, 64, ImGuiInputTextFlags.EnterReturnsTrue);
+                bool enter = DrawFilterBox(id + "_filter", ref mapFinderContentFilter);
                 ImGui.Separator();
 
                 string filter = NormalizeForMatch(mapFinderContentFilter);
@@ -3844,8 +3878,10 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
         picked = current;
         bool changed = false;
 
+        var names = new SortedSet<string>(availableMapNames, StringComparer.OrdinalIgnoreCase);
+        names.UnionWith(EndgameMapCatalog());
         var options = new List<string> { "" };
-        options.AddRange(availableMapNames);
+        options.AddRange(names);
         int currentIndex = options.FindIndex(o => string.Equals(o, current ?? "", StringComparison.OrdinalIgnoreCase));
         string Label(int i) => options[i].Length == 0 ? "Any map name" : options[i];
         string preview = string.IsNullOrEmpty(current) ? "Any map name" : current;
@@ -3858,8 +3894,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
                 }
 
                 ImGui.SetNextItemWidth(-float.Epsilon);
-                bool enter = ImGui.InputTextWithHint(id + "_filter", "Type to filter...",
-                    ref mapFinderNameFilter, 64, ImGuiInputTextFlags.EnterReturnsTrue);
+                bool enter = DrawFilterBox(id + "_filter", ref mapFinderNameFilter);
                 ImGui.Separator();
 
                 string filter = NormalizeForMatch(mapFinderNameFilter);
