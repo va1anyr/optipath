@@ -4,6 +4,8 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -31,7 +33,7 @@ namespace OptiPather;
 // loop only resolves live node positions for drawing.
 public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
 {
-    public const string Version = "3.1.1";
+    public const string Version = "3.2.0";
 
     // On-disk graph format version. Bump on any schema change to NodeDto/EdgeDto/GraphSnapshot;
     // a file written by a different version is discarded and rebuilt by re-panning the atlas.
@@ -2129,6 +2131,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
             }
         }
 
+        panDescs = descByCoord;
         AdvancePan(transform, anchored);
     }
 
@@ -2212,6 +2215,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
             fitCacheAt = DateTime.UtcNow;
             if (fresh.Valid) {
                 heldFit = fresh;
+                heldFitAt = DateTime.UtcNow;
                 heldFitSet = true;
                 heldAnchorCoord = fitAnchorCoord;
                 heldAnchorScreen = fitAnchorScreen;
@@ -2552,6 +2556,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
     private const double MarginalRejectFactor = 1.5;
     private const int HardRejectsToBlank = 3;
     private AtlasTransform heldFit;
+    private DateTime heldFitAt = DateTime.MinValue;
     private bool heldFitSet;
     private int hardRejectStreak;
     // Set by FitAtlasTransform when its rejection was marginal (solved, but rms a hair past the gate).
@@ -3289,6 +3294,7 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
                     panFramesSinceArm = 0;
                     panPhase = PanPhase.Measure;
                     panPhaseAt = DateTime.UtcNow;
+                    ArmSnap();
                     panActive = true;
                 }
             }
@@ -3403,9 +3409,16 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
                 float dx = (float)(panTargetX - camX), dy = (float)(panTargetY - camY);
                 float sx = minimapZoom * (minimapBasisXX * dx + minimapBasisXY * dy);
                 float sy = minimapZoom * (minimapBasisYX * dx + minimapBasisYY * dy);
+                if (snapStage is not (SnapStage.Off or SnapStage.Failed)) {
+                    AdvanceSnap(camX, camY, now);
+                    return;
+                }
                 if (sx * sx + sy * sy < PanDonePx * PanDonePx) {
                     if (panMovedCursor)
                         Input.SetCursorPos(panReturnPos);
+                    if (snapStage == SnapStage.Failed)
+                        SnapLog($"swiping finished, residual {MathF.Sqrt(sx * sx + sy * sy):0}px, {(now - snapArmedAt).TotalMilliseconds:0}ms total");
+                    CloseSnap();
                     panActive = false;
                     return;
                 }
@@ -3475,6 +3488,9 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
     {
         if (!panActive)
             return;
+        if (snapStage is not (SnapStage.Off or SnapStage.Failed))
+            SnapLog("pan aborted during snap stage " + snapStage);
+        CloseSnap();
         if (panMouseDown) {
             try { Input.LeftUp(); } catch { }
             panMouseDown = false;
@@ -3482,6 +3498,509 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
         if (panMovedCursor)
             try { Input.SetCursorPos(panReturnPos); } catch { }
         panActive = false;
+    }
+
+    #endregion
+
+
+    #region Instant snap
+
+    // The snap moves the atlas camera by writing its pan position. The jump is aimed with the nodes'
+    // world positions: a least-squares fit of atlas coordinate -> world position over every loaded
+    // node, matched once against two small probe writes to learn which world axes the pan follows.
+    // Where that match fails, the probe basis aims instead and is refined from every landing. A
+    // landing is only judged from fresh fits made after the write - the pan-followed transform lags
+    // a jump - and a bad reading waits for the next fit rather than steering the camera.
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteProcessMemory(IntPtr process, IntPtr address, byte[] buffer, int size, out IntPtr written);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    private const uint ProcessVmOperation = 0x0008;
+    private const uint ProcessVmWrite = 0x0020;
+    private const float SnapProbeStart = 400f;
+    private const float SnapProbeMax = 120000f;
+    private const int SnapMaxJumps = 4;
+    private const float SnapCloseEnoughPx = 120f;
+    private const double SnapReadTimeoutMs = 1500;
+
+    private enum SnapStage { Off, Start, ProbeX, ProbeY, Jump, Failed }
+
+    private Dictionary<Vector2i, AtlasNodeDescription> panDescs;
+    private SnapStage snapStage;
+    private IntPtr snapHandle;
+    private long snapAddr;
+    private Vector2 snapOrigPan;
+    private Vector2 snapWritten;
+    private bool snapWrote;
+    private Vector2 snapProbeFrom;
+    private float snapProbe = SnapProbeStart;
+    private int snapJumps;
+    private float snapLastResidual;
+    private DateTime snapArmedAt;
+
+    // Reading gate after a write.
+    private bool snapAwaiting;
+    private DateTime snapWroteAt;
+    private DateTime snapSeenFitAt;
+    private int snapFreshFits;
+    private double snapFitCamX, snapFitCamY;
+    private bool snapStable;
+    private double snapBaseCamX, snapBaseCamY;
+    private Vector2 snapBasePan;
+
+    // Atlas coordinates per pan unit (column 0 = pan X, column 1 = pan Y).
+    private bool snapBasisSet;
+    private double snapGxx, snapGyx, snapGxy, snapGyy;
+
+    // World per atlas coordinate, from this snap's node fit.
+    private bool snapWorldFit;
+    private double snapWxx, snapWxy, snapWyx, snapWyy;
+    private double snapWcx, snapWcy;
+    // World axes the pan follows: world = scale * Perm * pan + offset (Perm a signed permutation).
+    private bool snapWorldMatched;
+    private int snapAxisA, snapAxisB;
+    private double snapPxx, snapPxy, snapPyx, snapPyy;
+    private double snapWorldScale = 1;
+
+    private void ArmSnap()
+    {
+        CloseSnap();
+        snapStage = Settings.ClickToPan && Settings.InstantSnap ? SnapStage.Start : SnapStage.Off;
+        snapWrote = false;
+        snapJumps = 0;
+        snapAwaiting = false;
+        snapLastResidual = float.MaxValue;
+        snapArmedAt = DateTime.UtcNow;
+    }
+
+    private void CloseSnap()
+    {
+        if (snapHandle != IntPtr.Zero) {
+            try { CloseHandle(snapHandle); } catch { }
+            snapHandle = IntPtr.Zero;
+        }
+    }
+
+    private void FailSnap(string why, bool restore)
+    {
+        SnapLog("falling back to swiping: " + why);
+        if (restore)
+            WritePan(snapOrigPan, "restore");
+        CloseSnap();
+        snapStage = SnapStage.Failed;
+    }
+
+    private void FinishSnap(string why, float residual)
+    {
+        SnapLog($"done ({why}), residual {residual:0}px after {snapJumps} jump(s), {(DateTime.UtcNow - snapArmedAt).TotalMilliseconds:0}ms");
+        CloseSnap();
+        if (panMovedCursor)
+            Input.SetCursorPos(panReturnPos);
+        panActive = false;
+    }
+
+    private Vector2 OffsetPx(double dx, double dy) => new(
+        (float)(minimapZoom * (minimapBasisXX * dx + minimapBasisXY * dy)),
+        (float)(minimapZoom * (minimapBasisYX * dx + minimapBasisYY * dy)));
+
+    private static long ResolvePanOffset()
+    {
+        const BindingFlags any = BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var type = typeof(AtlasCameraHelper);
+        object value = type.GetField("PanOffset", any) is { IsStatic: true } f ? f.GetValue(null)
+            : type.GetProperty("PanOffset", any)?.GetGetMethod(true) is { IsStatic: true } g ? g.Invoke(null, null)
+            : null;
+        return value == null ? 0 : Convert.ToInt64(value);
+    }
+
+    private bool TryReadPan(out Vector2 pan)
+    {
+        pan = default;
+        try {
+            var mem = GameController.Memory;
+            pan = new Vector2(mem.Read<float>(snapAddr), mem.Read<float>(snapAddr + 4));
+            return float.IsFinite(pan.X) && float.IsFinite(pan.Y);
+        } catch {
+            return false;
+        }
+    }
+
+    private bool TryCurrentPan(out Vector2 pan)
+    {
+        bool read = TryReadPan(out var live);
+        if (!snapWrote) {
+            pan = live;
+            return read;
+        }
+        if (read && Vector2.Distance(live, snapWritten) > 0.5f)
+            SnapLog($"pan reads {live.X:0.##},{live.Y:0.##} but {snapWritten.X:0.##},{snapWritten.Y:0.##} was written");
+        pan = snapWritten;
+        return true;
+    }
+
+    private bool WritePan(Vector2 pan, string label)
+    {
+        if (snapHandle == IntPtr.Zero || snapAddr == 0)
+            return false;
+        var bytes = new byte[8];
+        BitConverter.TryWriteBytes(bytes.AsSpan(0, 4), pan.X);
+        BitConverter.TryWriteBytes(bytes.AsSpan(4, 4), pan.Y);
+        bool ok = WriteProcessMemory(snapHandle, new IntPtr(snapAddr), bytes, 8, out var written) && written == 8;
+        if (ok) {
+            snapWritten = pan;
+            snapWrote = true;
+        }
+        SnapLog($"write {label}: pan {pan.X:0.##},{pan.Y:0.##} ok={ok}" + (ok ? "" : $" err={Marshal.GetLastWin32Error()}"));
+        return ok;
+    }
+
+    private void SnapLog(string line)
+    {
+        if (!Settings.InstantSnapLog)
+            return;
+        try {
+            var path = Path.Combine(ConfigDirectory, "snap.log");
+            var info = new FileInfo(path);
+            if (info.Exists && info.Length > 512 * 1024)
+                info.Delete();
+            File.AppendAllText(path, $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
+        } catch {
+        }
+    }
+
+    // Least-squares plane through (coordinate -> one world component); returns the RMS misfit.
+    private static double FitPlane(List<(double x, double y, double v)> pts, out double a, out double b, out double c)
+    {
+        a = b = c = 0;
+        double sxx = 0, sxy = 0, syy = 0, sx = 0, sy = 0, n = pts.Count, sxv = 0, syv = 0, sv = 0;
+        foreach (var p in pts) {
+            sxx += p.x * p.x; sxy += p.x * p.y; syy += p.y * p.y; sx += p.x; sy += p.y;
+            sxv += p.x * p.v; syv += p.y * p.v; sv += p.v;
+        }
+        // Normal equations [sxx sxy sx; sxy syy sy; sx sy n] [a b c] = [sxv syv sv], by Cramer's rule.
+        double Det(double m00, double m01, double m02, double m10, double m11, double m12, double m20, double m21, double m22)
+            => m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20) + m02 * (m10 * m21 - m11 * m20);
+        double d = Det(sxx, sxy, sx, sxy, syy, sy, sx, sy, n);
+        if (Math.Abs(d) < 1e-9)
+            return double.MaxValue;
+        a = Det(sxv, sxy, sx, syv, syy, sy, sv, sy, n) / d;
+        b = Det(sxx, sxv, sx, sxy, syv, sy, sx, sv, n) / d;
+        c = Det(sxx, sxy, sxv, sxy, syy, syv, sx, sy, sv) / d;
+        double err = 0;
+        foreach (var p in pts) {
+            double r = a * p.x + b * p.y + c - p.v;
+            err += r * r;
+        }
+        return Math.Sqrt(err / n);
+    }
+
+    private readonly double[] worldA = new double[3], worldB = new double[3], worldC = new double[3], worldRms = new double[3];
+
+    private bool FitWorld()
+    {
+        snapWorldFit = false;
+        var descs = panDescs;
+        if (descs == null)
+            return false;
+        var comps = new[] { new List<(double, double, double)>(), new List<(double, double, double)>(), new List<(double, double, double)>() };
+        foreach (var (coord, desc) in descs) {
+            Vector3 pos;
+            try {
+                var d3 = desc?.Description3D;
+                if (d3 == null)
+                    continue;
+                pos = d3.Position;
+            } catch {
+                continue;
+            }
+            if (!float.IsFinite(pos.X) || !float.IsFinite(pos.Y) || !float.IsFinite(pos.Z) || pos == Vector3.Zero)
+                continue;
+            comps[0].Add((coord.X, coord.Y, pos.X));
+            comps[1].Add((coord.X, coord.Y, pos.Y));
+            comps[2].Add((coord.X, coord.Y, pos.Z));
+        }
+        if (comps[0].Count < 12) {
+            SnapLog($"world fit: only {comps[0].Count} nodes with positions");
+            return false;
+        }
+        for (int i = 0; i < 3; i++)
+            worldRms[i] = FitPlane(comps[i], out worldA[i], out worldB[i], out worldC[i]);
+        SnapLog($"world fit over {comps[0].Count} nodes: " + string.Join("  ", Enumerable.Range(0, 3).Select(i =>
+            $"{"XYZ"[i]} = {worldA[i]:0.##}*cx + {worldB[i]:0.##}*cy + {worldC[i]:0.#} (rms {worldRms[i]:0.#})")));
+        return true;
+    }
+
+    private void UseWorldAxes(int a, int b)
+    {
+        snapWxx = worldA[a]; snapWxy = worldB[a]; snapWcx = worldC[a];
+        snapWyx = worldA[b]; snapWyy = worldB[b]; snapWcy = worldC[b];
+        double det = snapWxx * snapWyy - snapWxy * snapWyx;
+        snapWorldFit = Math.Abs(det) > 1e-6 && worldRms[a] < double.MaxValue && worldRms[b] < double.MaxValue;
+    }
+
+    // With a probe basis in hand, find the pair of world axes that the pan moves along one to one
+    // (up to sign, order and a common scale).
+    private void MatchWorldAxes()
+    {
+        snapWorldMatched = false;
+        double bestErr = double.MaxValue;
+        (int, int) bestAxes = default;
+        double bestScale = 1, bpxx = 0, bpxy = 0, bpyx = 0, bpyy = 0;
+        foreach (var (a, b) in new[] { (0, 1), (0, 2), (1, 2) }) {
+            UseWorldAxes(a, b);
+            if (!snapWorldFit)
+                continue;
+            // World per pan unit.
+            double txx = snapWxx * snapGxx + snapWxy * snapGyx, txy = snapWxx * snapGxy + snapWxy * snapGyy;
+            double tyx = snapWyx * snapGxx + snapWyy * snapGyx, tyy = snapWyx * snapGxy + snapWyy * snapGyy;
+            foreach (bool swap in new[] { false, true })
+            foreach (int sa in new[] { 1, -1 })
+            foreach (int sb in new[] { 1, -1 }) {
+                double pxx = swap ? 0 : sa, pxy = swap ? sa : 0, pyx = swap ? sb : 0, pyy = swap ? 0 : sb;
+                double scale = (pxx * txx + pxy * txy + pyx * tyx + pyy * tyy) / 2;
+                if (scale <= 0)
+                    continue;
+                double err = new[] { txx - scale * pxx, txy - scale * pxy, tyx - scale * pyx, tyy - scale * pyy }
+                    .Max(Math.Abs) / scale;
+                if (err < bestErr) {
+                    bestErr = err;
+                    bestAxes = (a, b);
+                    bestScale = scale;
+                    (bpxx, bpxy, bpyx, bpyy) = (pxx, pxy, pyx, pyy);
+                }
+            }
+        }
+        if (bestErr < 0.35) {
+            snapWorldMatched = true;
+            (snapAxisA, snapAxisB) = bestAxes;
+            (snapPxx, snapPxy, snapPyx, snapPyy) = (bpxx, bpxy, bpyx, bpyy);
+            snapWorldScale = Math.Abs(bestScale - 1) < 0.2 ? 1 : bestScale;
+            SnapLog($"pan follows world {"XYZ"[snapAxisA]}{"XYZ"[snapAxisB]}: perm [{snapPxx} {snapPxy}; {snapPyx} {snapPyy}] scale {bestScale:0.###} -> {snapWorldScale:0.###} (mismatch {bestErr:0.###})");
+        } else {
+            SnapLog($"pan does not match any world axis pair (best mismatch {bestErr:0.###}); aiming with the probe basis");
+        }
+    }
+
+    // Pan change that should move the view center by (dx, dy) atlas units.
+    private bool TryPanDelta(double dx, double dy, out Vector2 delta, out string how)
+    {
+        delta = default;
+        how = "";
+        if (snapWorldMatched) {
+            UseWorldAxes(snapAxisA, snapAxisB);
+            if (snapWorldFit) {
+                double wx = snapWxx * dx + snapWxy * dy, wy = snapWyx * dx + snapWyy * dy;
+                // world = scale * P * pan, P a signed permutation, so pan = P^T * world / scale.
+                delta = new Vector2((float)((snapPxx * wx + snapPyx * wy) / snapWorldScale),
+                                    (float)((snapPxy * wx + snapPyy * wy) / snapWorldScale));
+                how = "world";
+                return true;
+            }
+        }
+        if (!snapBasisSet)
+            return false;
+        double det = snapGxx * snapGyy - snapGxy * snapGyx;
+        if (Math.Abs(det) < 1e-12)
+            return false;
+        delta = new Vector2((float)((snapGyy * dx - snapGxy * dy) / det), (float)((snapGxx * dy - snapGyx * dx) / det));
+        how = "basis";
+        return true;
+    }
+
+    // Folds one observed (pan change -> atlas change) into the probe basis.
+    private void RefineBasis(Vector2 dPan, double dgx, double dgy)
+    {
+        double nn = (double)dPan.X * dPan.X + (double)dPan.Y * dPan.Y;
+        if (!snapBasisSet || nn < 1)
+            return;
+        double ex = dgx - (snapGxx * dPan.X + snapGxy * dPan.Y);
+        double ey = dgy - (snapGyx * dPan.X + snapGyy * dPan.Y);
+        snapGxx += ex * dPan.X / nn; snapGxy += ex * dPan.Y / nn;
+        snapGyx += ey * dPan.X / nn; snapGyy += ey * dPan.Y / nn;
+    }
+
+    private bool BeginSnapWrite(Vector2 pan, string label, double camX, double camY)
+    {
+        TryCurrentPan(out snapBasePan);
+        snapBaseCamX = camX;
+        snapBaseCamY = camY;
+        if (!WritePan(pan, label))
+            return false;
+        snapAwaiting = true;
+        snapWroteAt = DateTime.UtcNow;
+        snapSeenFitAt = heldFitAt;
+        snapFreshFits = 0;
+        snapStable = false;
+        return true;
+    }
+
+    private void StartProbe(SnapStage stage, double camX, double camY, bool keepFrom = false)
+    {
+        if (!keepFrom && !TryCurrentPan(out snapProbeFrom)) {
+            FailSnap("cannot read the pan position", true);
+            return;
+        }
+        snapStage = stage;
+        var step = stage == SnapStage.ProbeX ? new Vector2(snapProbe, 0) : new Vector2(0, snapProbe);
+        if (!BeginSnapWrite(snapProbeFrom + step, stage == SnapStage.ProbeX ? "probe x" : "probe y", camX, camY))
+            FailSnap("write refused", true);
+    }
+
+    // True once a reading after the last write can be trusted: two fresh fits, made after the write,
+    // that agree within a few pixels. Forces a refit every frame while waiting.
+    private bool SnapReadingReady(double camX, double camY, DateTime now, out bool timedOut)
+    {
+        timedOut = false;
+        fitCacheAt = DateTime.MinValue;
+        if (heldFitAt > snapWroteAt.AddMilliseconds(20) && heldFitAt != snapSeenFitAt) {
+            snapSeenFitAt = heldFitAt;
+            if (snapFreshFits > 0 && OffsetPx(camX - snapFitCamX, camY - snapFitCamY).Length() < 3f)
+                snapStable = true;
+            snapFitCamX = camX;
+            snapFitCamY = camY;
+            snapFreshFits++;
+        }
+        if (snapStable)
+            return true;
+        if ((now - snapWroteAt).TotalMilliseconds > SnapReadTimeoutMs) {
+            timedOut = true;
+            return snapFreshFits > 0;
+        }
+        return false;
+    }
+
+    private void AdvanceSnap(double camX, double camY, DateTime now)
+    {
+        if (snapAwaiting) {
+            if (!SnapReadingReady(camX, camY, now, out bool timedOut)) {
+                if (timedOut)
+                    FailSnap("no fresh view fit after the write", false);
+                return;
+            }
+            if (timedOut)
+                SnapLog("reading accepted after timeout without two agreeing fits");
+            snapAwaiting = false;
+            camX = snapFitCamX;
+            camY = snapFitCamY;
+        }
+
+        switch (snapStage) {
+            case SnapStage.Start: {
+                var helper = AtlasPanel?.CameraHelper;
+                long offset = ResolvePanOffset();
+                long baseAddr = helper?.Address ?? 0;
+                SnapLog($"--- snap {Version}: PanOffset=0x{offset:X} basisKnown={snapBasisSet} worldMatched={snapWorldMatched}");
+                if (baseAddr == 0 || offset <= 0) {
+                    FailSnap("camera helper or PanOffset unavailable", false);
+                    return;
+                }
+                snapAddr = baseAddr + offset;
+                if (!TryReadPan(out snapOrigPan)) {
+                    FailSnap("cannot read the pan position", false);
+                    return;
+                }
+                int pid = GameController.Memory.Process?.Id ?? 0;
+                snapHandle = pid == 0 ? IntPtr.Zero : OpenProcess(ProcessVmOperation | ProcessVmWrite, false, pid);
+                if (snapHandle == IntPtr.Zero) {
+                    FailSnap($"OpenProcess failed (err {Marshal.GetLastWin32Error()})", false);
+                    return;
+                }
+                if (FitWorld() && snapBasisSet && !snapWorldMatched)
+                    MatchWorldAxes();
+                SnapLog($"start: pan {snapOrigPan.X:0.#},{snapOrigPan.Y:0.#} view {camX:0.###},{camY:0.###} target {panTargetX:0.###},{panTargetY:0.###}");
+                if (snapBasisSet) {
+                    snapStage = SnapStage.Jump;
+                    AdvanceSnap(camX, camY, now);
+                } else {
+                    snapProbe = SnapProbeStart;
+                    StartProbe(SnapStage.ProbeX, camX, camY);
+                }
+                return;
+            }
+            case SnapStage.ProbeX:
+            case SnapStage.ProbeY: {
+                double gx = camX - snapBaseCamX, gy = camY - snapBaseCamY;
+                float movedPx = OffsetPx(gx, gy).Length();
+                SnapLog($"{snapStage} {snapProbe:0}: moved {movedPx:0.#}px ({gx:0.###},{gy:0.###} atlas)");
+                if (movedPx < 8f) {
+                    if (snapProbe * 4 <= SnapProbeMax) {
+                        snapProbe *= 4;
+                        WritePan(snapProbeFrom, "undo probe");
+                        StartProbe(snapStage, camX, camY, true);
+                    } else {
+                        FailSnap("pan writes do not move the camera", true);
+                    }
+                    return;
+                }
+                if (snapStage == SnapStage.ProbeX) {
+                    snapGxx = gx / snapProbe;
+                    snapGyx = gy / snapProbe;
+                    StartProbe(SnapStage.ProbeY, camX, camY);
+                    return;
+                }
+                snapGxy = gx / snapProbe;
+                snapGyy = gy / snapProbe;
+                double det = snapGxx * snapGyy - snapGxy * snapGyx;
+                double scale = Math.Sqrt((snapGxx * snapGxx + snapGyx * snapGyx) * (snapGxy * snapGxy + snapGyy * snapGyy));
+                SnapLog($"probe basis: [{snapGxx:E3} {snapGxy:E3}; {snapGyx:E3} {snapGyy:E3}]");
+                if (scale <= 0 || Math.Abs(det) < 0.2 * scale) {
+                    FailSnap("pan axes are not independent", true);
+                    return;
+                }
+                snapBasisSet = true;
+                MatchWorldAxes();
+                snapStage = SnapStage.Jump;
+                AdvanceSnap(camX, camY, now);
+                return;
+            }
+            case SnapStage.Jump: {
+                double dx = panTargetX - camX, dy = panTargetY - camY;
+                float residual = OffsetPx(dx, dy).Length();
+                if (snapJumps > 0) {
+                    var dPan = snapWritten - snapBasePan;
+                    double mgx = camX - snapBaseCamX, mgy = camY - snapBaseCamY;
+                    SnapLog($"after jump {snapJumps}: view {camX:0.###},{camY:0.###} moved {mgx:0.###},{mgy:0.###} atlas for pan {dPan.X:0.#},{dPan.Y:0.#}; residual {residual:0}px");
+                    RefineBasis(dPan, mgx, mgy);
+                }
+                if (residual < PanDonePx) {
+                    FinishSnap("arrived", residual);
+                    return;
+                }
+                if (snapJumps >= SnapMaxJumps) {
+                    if (residual < SnapCloseEnoughPx)
+                        FinishSnap("close enough", residual);
+                    else
+                        FailSnap("out of jumps", false);
+                    return;
+                }
+                if (!TryPanDelta(dx, dy, out var delta, out string how)) {
+                    FailSnap("no pan mapping", false);
+                    return;
+                }
+                // A landing that barely improves on the last one means the world aim is off; the
+                // basis has been learning from every landing, so the next attempt aims with it.
+                if (snapJumps > 0 && residual > 0.8f * snapLastResidual && how == "world") {
+                    snapWorldMatched = false;
+                    SnapLog("world aim is not converging; switching to the refined basis");
+                    TryPanDelta(dx, dy, out delta, out how);
+                }
+                if (!TryCurrentPan(out var pan)) {
+                    FailSnap("cannot read the pan position", false);
+                    return;
+                }
+                snapLastResidual = residual;
+                snapJumps++;
+                if (!BeginSnapWrite(pan + delta, $"jump {snapJumps} ({how})", camX, camY))
+                    FailSnap("write refused", false);
+                return;
+            }
+        }
     }
 
     #endregion

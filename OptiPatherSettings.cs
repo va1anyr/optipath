@@ -88,6 +88,14 @@ public class OptiPatherSettings : ISettings
     [Menu("Pan Speed", "How aggressively click-to-pan swipes the atlas. Higher is snappier: longer swipes with shorter pauses between them. If the view overshoots and corrects a lot on your machine, turn it down.")]
     public RangeNode<int> PanSpeed { get; set; } = new RangeNode<int>(7, 1, 10);
 
+    [ConditionalDisplay(nameof(ClickToPan), true)]
+    [Menu("Instant Snap", "Jump the atlas camera straight to the clicked spot by writing its position into the game's memory, instead of swiping. If the jump does not take, the pan falls back to swiping.")]
+    public ToggleNode InstantSnap { get; set; } = new ToggleNode(true);
+
+    [ConditionalDisplay(nameof(InstantSnap), true)]
+    [Menu("Log Snaps", "Write every snap step to snap.log in the plugin's config folder. Useful when reporting a snap that misses.")]
+    public ToggleNode InstantSnapLog { get; set; } = new ToggleNode(false);
+
     // Last dragged minimap position, remembered across sessions; negative means not placed yet
     // (it then defaults to the top-right corner).
     public float MinimapPosX { get; set; } = -1f;
