@@ -33,7 +33,7 @@ namespace OptiPather;
 // loop only resolves live node positions for drawing.
 public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
 {
-    public const string Version = "3.2.0";
+    public const string Version = "3.2.1";
 
     // On-disk graph format version. Bump on any schema change to NodeDto/EdgeDto/GraphSnapshot;
     // a file written by a different version is discarded and rebuilt by re-panning the atlas.
@@ -4747,6 +4747,11 @@ public class OptiPather : BaseSettingsPlugin<OptiPatherSettings>
                     continue;
 
                 RectangleF mapTooltip = tooltip.GetClientRect();
+                // Skip anything panel-sized: only a node tooltip should hide the overlay under it.
+                if (mapTooltip.Width <= 0 || mapTooltip.Height <= 0
+                    || mapTooltip.Width > cachedScreenRect.Width * 0.5f
+                    || mapTooltip.Height > cachedScreenRect.Height * 0.75f)
+                    continue;
                 mapTooltip.Inflate(mapTooltip.Width * 0.1f, mapTooltip.Height * 0.1f);
                 cachedTooltipRects.Add(mapTooltip);
             }
